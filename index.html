@@ -127,6 +127,41 @@ function importData(ev){
   r.readAsText(f);ev.target.value='';
 }
 
+const PDFJS='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+async function importPdf(ev){
+  const f=ev.target.files[0];ev.target.value='';if(!f)return;
+  const sid=st.s;
+  const busy=t=>{$('#ov').innerHTML=`<div class="ov"><div class="md"><h2>${t}</h2></div></div>`};
+  const fail=t=>{$('#ov').innerHTML='';alert(t)};
+  busy('Reading PDF… please wait');
+  try{
+    if(!window.pdfjsLib){
+      await new Promise((ok,no)=>{const x=document.createElement('script');x.src=PDFJS+'pdf.min.js';x.onload=ok;x.onerror=no;document.head.appendChild(x)});
+      const w=await (await fetch(PDFJS+'pdf.worker.min.js')).text();
+      pdfjsLib.GlobalWorkerOptions.workerSrc=URL.createObjectURL(new Blob([w],{type:'text/javascript'}));
+    }
+    const pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer()}).promise;
+    const out=[];
+    for(let p=1;p<=pdf.numPages;p++){
+      busy('Reading page '+p+' of '+pdf.numPages+'…');
+      const tc=await (await pdf.getPage(p)).getTextContent();
+      let line='',y=null;const lines=[];
+      tc.items.forEach(it=>{const yy=it.transform[5];
+        if(y!==null&&Math.abs(yy-y)>3){lines.push(line.replace(/ {2,}/g,' ').trim());line=''}
+        line+=it.str+' ';y=yy});
+      lines.push(line.replace(/ {2,}/g,' ').trim());
+      out.push(lines.filter(Boolean).join('\n'));
+    }
+    const text=out.filter(Boolean).join('\n\n');
+    if(!text.trim())return fail('No text found in this PDF. It may be scanned pictures, and I cannot read pictures yet.');
+    const s=D.subjects.find(x=>x.id===sid);if(!s)return fail('Subject not found.');
+    if(new Blob([JSON.stringify(s)+text]).size>900000)return fail('This PDF is too big to save in one subject. Please try a smaller PDF or split it.');
+    const n={id:uid(),title:f.name.replace(/\.pdf$/i,''),text};
+    s.notes.unshift(n);save();$('#ov').innerHTML='';
+    go({v:'note',s:sid,n:n.id});
+  }catch(e){fail('Could not read this PDF. Check your internet and try again.')}
+}
+
 function subject(m){
   const s=S();head(s.name,()=>go({v:'home'}));
   const c=st.tab==='cards';
@@ -134,6 +169,7 @@ function subject(m){
   if(c)h+=s.decks.length?s.decks.map(d=>`<div class="item" style="--c:${s.color}" data-id="${d.id}"><div class="t"><b>${esc(d.name)}</b><small>${d.cards.length} cards</small></div><button class="ib" data-e="${d.id}">✎</button></div>`).join(''):`<div class="empty">No flashcard files yet.<br>Tap “+ File” to make one.</div>`;
   else h+=s.notes.length?s.notes.map(n=>`<div class="item" style="--c:${s.color}" data-id="${n.id}"><div class="t"><b>${esc(n.title||'Untitled')}</b><div><small>${esc((n.text||'').slice(0,60))||'Empty note'}</small></div></div><button class="ib" data-e="${n.id}">✕</button></div>`).join(''):`<div class="empty">No notes yet.<br>Tap “+ Note” to write one.</div>`;
   m.innerHTML=h;
+  if(!c){m.querySelector('.tabs').insertAdjacentHTML('afterend','<button class="bigbtn" id="pd" style="background:linear-gradient(135deg,#ff9f43,#ff6b6b);color:#fff">📄 Import PDF as note</button><input type="file" id="pf" accept="application/pdf,.pdf" hidden>');$('#pd').onclick=()=>$('#pf').click();$('#pf').onchange=importPdf}
   m.querySelectorAll('[data-t]').forEach(e=>e.onclick=()=>go({tab:e.dataset.t}));
   m.querySelectorAll('.item').forEach(e=>e.onclick=ev=>{if(ev.target.dataset.e)return;go(c?{v:'deck',d:e.dataset.id}:{v:'note',n:e.dataset.id})});
   m.querySelectorAll('[data-e]').forEach(e=>e.onclick=()=>{
