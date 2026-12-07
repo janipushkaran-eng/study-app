@@ -15,7 +15,11 @@ header h1{font-size:20px;margin:0;flex:1;overflow:hidden;text-overflow:ellipsis;
 header button{background:rgba(255,255,255,.25);color:#fff;border:0;border-radius:12px;font-size:18px;padding:6px 12px}
 main{padding:16px;max-width:640px;margin:auto;padding-bottom:100px}
 .tabs{display:flex;gap:8px;margin-bottom:14px}
-.tabs button{flex:1;padding:12px;border:0;border-radius:14px;background:var(--card);color:var(--tx);font-size:16px;font-weight:600}
+.tabs button{flex:1;padding:12px 4px;border:0;border-radius:14px;background:var(--card);color:var(--tx);font-size:14px;font-weight:600}
+.zb{position:sticky;top:calc(env(safe-area-inset-top,0px) + 54px);z-index:4;display:flex;align-items:center;justify-content:center;gap:14px;padding:8px;margin-bottom:10px;background:var(--card);border-radius:14px;box-shadow:0 2px 8px rgba(80,70,160,.15)}
+.zb button{border:0;background:var(--ac);color:#fff;border-radius:10px;width:44px;height:36px;font-size:20px;font-weight:700}
+.zb span{font-size:14px;color:var(--mu);min-width:130px;text-align:center}
+.pg{background:#fff;margin:0 0 12px;box-shadow:0 2px 10px rgba(0,0,0,.2)}
 .tabs button.on{background:var(--ac);color:#fff}
 .item{display:flex;align-items:center;gap:10px;background:var(--card);border-radius:18px;padding:16px;margin-bottom:12px;border-left:8px solid var(--c,var(--ac));box-shadow:0 2px 8px rgba(80,70,160,.1)}
 .item .t{flex:1;min-width:0}.item b{display:block;font-size:17px}.item small{color:var(--mu)}
@@ -83,8 +87,8 @@ function head(title,back,act,fn){
 function fab(label,fn){$('#fab').innerHTML=label?`<button class="fab" id="fb">${label}</button>`:'';if(label)$('#fb').onclick=fn}
 
 function render(){
-  const m=$('#m');m.scrollTop=0;
-  if(st.v==='home')home(m);
+  const m=$('#m');m.scrollTop=0;if(pio){pio.disconnect();pio=null}pdfUpd=null;pdfTok++;m.style.maxWidth=st.v==='pdf'?'900px':'';
+  if(st.v==='pdf')pdfView(m);else if(st.v==='home')home(m);
   else if(st.v==='subject')subject(m);
   else if(st.v==='deck')deck(m);
   else if(st.v==='study')study(m);
@@ -162,23 +166,142 @@ async function importPdf(ev){
   }catch(e){fail('Could not read this PDF. Check your internet and try again.')}
 }
 
+/* ---- PDF files (exact pages) ---- */
+let pio=null,pdfTok=0,pdfUpd=null,upBusy=false;
+window.addEventListener('scroll',()=>{if(pdfUpd)pdfUpd()},{passive:true});
+const CH=700000;
+const idb=()=>new Promise((ok,no)=>{const r=indexedDB.open('studypdf',1);r.onupgradeneeded=()=>r.result.createObjectStore('f');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const idbGet=async k=>{const d=await idb();return new Promise((ok,no)=>{const q=d.transaction('f').objectStore('f').get(k);q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error)})};
+const idbSet=async(k,v)=>{const d=await idb();return new Promise((ok,no)=>{const t=d.transaction('f','readwrite');t.objectStore('f').put(v,k);t.oncomplete=()=>ok();t.onerror=()=>no(t.error)})};
+const idbDel=async k=>{const d=await idb();return new Promise((ok,no)=>{const t=d.transaction('f','readwrite');t.objectStore('f').delete(k);t.oncomplete=()=>ok();t.onerror=()=>no(t.error)})};
+const toB64=buf=>{const u=new Uint8Array(buf);let s='';for(let i=0;i<u.length;i+=0x8000)s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));return btoa(s)};
+const fromB64=str=>{const bin=atob(str),u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u.buffer};
+const pcol=()=>db.collection('users').doc(user.uid).collection('pdfs');
+const upSet=()=>{try{return JSON.parse(localStorage.getItem('pdfup')||'[]')}catch(e){return[]}};
+const markUp=id=>{try{const u=upSet();if(!u.includes(id)){u.push(id);localStorage.setItem('pdfup',JSON.stringify(u))}}catch(e){}};
+const ovMsg=t=>{$('#ov').innerHTML=`<div class="ov"><div class="md"><h2>${esc(t)}</h2></div></div>`};
+async function loadPdfjs(){
+  if(window.pdfjsLib)return;
+  await new Promise((ok,no)=>{const x=document.createElement('script');x.src=PDFJS+'pdf.min.js';x.onload=ok;x.onerror=no;document.head.appendChild(x)});
+  const w=await (await fetch(PDFJS+'pdf.worker.min.js')).text();
+  pdfjsLib.GlobalWorkerOptions.workerSrc=URL.createObjectURL(new Blob([w],{type:'text/javascript'}));
+}
+async function uploadPdf(id){
+  try{
+    if(!user||!db||upSet().includes(id))return;
+    const buf=await idbGet(id);if(!buf)return;
+    const b=toB64(buf),n=Math.ceil(b.length/CH),c=pcol();
+    for(let i=0;i<n;i++)c.doc(id+'_'+i).set({pid:id,i,n,d:b.slice(i*CH,(i+1)*CH)});
+    await db.waitForPendingWrites();markUp(id);
+  }catch(e){}
+}
+async function syncPdfs(){
+  if(upBusy)return;upBusy=true;
+  try{for(const s of D.subjects)for(const p of (s.pdfs||[]))await uploadPdf(p.id)}catch(e){}
+  upBusy=false;
+}
+async function getFile(id){
+  let b;try{b=await idbGet(id)}catch(e){throw{msg:'This browser cannot keep PDF files here.'}}
+  if(b)return b;
+  if(!db||!user)throw{msg:'This PDF was added on another device. Sign in with Google here to download it.'};
+  const q=await pcol().where('pid','==',id).get();
+  if(q.empty)throw{msg:'This PDF is not in the cloud yet. Open the app on the device where you added it, sign in, and wait a minute.'};
+  const parts=[];q.forEach(d=>parts.push(d.data()));
+  if(parts.length<parts[0].n)throw{msg:'The PDF is still uploading from your other device. Please try again in a minute.'};
+  parts.sort((a,b)=>a.i-b.i);
+  b=fromB64(parts.map(x=>x.d).join(''));
+  try{await idbSet(id,b);markUp(id)}catch(e){}
+  return b;
+}
+async function addPdf(ev){
+  const f=ev.target.files[0];ev.target.value='';if(!f)return;
+  const sid=st.s;
+  if(f.size>15*1024*1024)return alert('This PDF is bigger than 15 MB. Please use a smaller PDF or split it.');
+  ovMsg('Saving PDF… please wait');
+  try{
+    const buf=await f.arrayBuffer(),id=uid();
+    await idbSet(id,buf);
+    const s=D.subjects.find(x=>x.id===sid);
+    (s.pdfs=s.pdfs||[]).push({id,name:f.name.replace(/\.pdf$/i,''),size:f.size});
+    save();$('#ov').innerHTML='';render();uploadPdf(id);
+  }catch(e){$('#ov').innerHTML='';alert('Could not save this PDF.')}
+}
+async function pdfView(m){
+  const s=S(),p=s&&(s.pdfs||[]).find(x=>x.id===st.p);
+  head(p?p.name:'PDF',()=>go({v:'subject',tab:'pdfs'}));fab();
+  if(!p){go({v:'subject',tab:'pdfs'});return}
+  const my=pdfTok;
+  m.innerHTML='<div class="empty">Opening PDF…<br>Please wait</div>';
+  try{
+    const buf=await getFile(p.id);
+    await loadPdfjs();
+    const doc=await pdfjsLib.getDocument({data:new Uint8Array(buf.slice(0))}).promise;
+    if(my!==pdfTok)return;
+    m.innerHTML='<div class="zb"><button id="zm">−</button><span id="zl"></span><button id="zp">+</button></div><div id="pgs" style="overflow-x:auto"></div>';
+    const wrap=$('#pgs'),n=doc.numPages;let zoom=1,cur=1;
+    const r0=(await doc.getPage(1)).getViewport({scale:1}),ratio=r0.height/r0.width;
+    const pgs=[];
+    for(let i=1;i<=n;i++){const d=document.createElement('div');d.className='pg';d.dataset.i=i;wrap.appendChild(d);pgs.push(d)}
+    const lab=()=>{$('#zl').textContent='Page '+cur+' / '+n+' · '+Math.round(zoom*100)+'%'};
+    const size=()=>{const W=wrap.clientWidth*zoom;pgs.forEach(d=>{d.style.width=W+'px';if(!d.dataset.r)d.style.height=(W*ratio)+'px'})};
+    const draw=async d=>{
+      const i=+d.dataset.i,tk=(d._t=(d._t||0)+1);
+      try{
+        const pg=await doc.getPage(i),v0=pg.getViewport({scale:1}),W=wrap.clientWidth*zoom,sc=W/v0.width,dpr=Math.min(window.devicePixelRatio||1,2),v=pg.getViewport({scale:sc*dpr});
+        const cv=document.createElement('canvas');cv.width=v.width;cv.height=v.height;
+        cv.style.cssText='display:block;width:'+W+'px;height:'+(v.height/dpr)+'px';
+        await pg.render({canvasContext:cv.getContext('2d'),viewport:v}).promise;
+        if(d._t!==tk)return;
+        d.replaceChildren(cv);d.style.height=(v.height/dpr)+'px';d.dataset.r='1';
+      }catch(e){}
+    };
+    const io=new IntersectionObserver(es=>es.forEach(e=>{
+      const d=e.target;
+      if(e.isIntersecting){
+        if(!d.dataset.r&&!d._busy){d._busy=1;draw(d).finally(()=>{d._busy=0;if(d._stale){d._stale=0;io.unobserve(d);io.observe(d)}})}
+      }else{d._t=(d._t||0)+1;if(d._busy)d._stale=1;if(d.dataset.r){d.replaceChildren();d.dataset.r=''}}
+    }),{rootMargin:'800px 0px'});
+    pio=io;
+    const setZ=z=>{z=Math.max(1,Math.min(3,z));if(z===zoom)return;zoom=z;
+      pgs.forEach(d=>{d._t=(d._t||0)+1;if(d._busy)d._stale=1;d.replaceChildren();d.dataset.r='';d.style.height=''});
+      size();lab();io.disconnect();pgs.forEach(d=>io.observe(d))};
+    $('#zm').onclick=()=>setZ(zoom-.5);$('#zp').onclick=()=>setZ(zoom+.5);
+    pdfUpd=()=>{for(const d of pgs){if(d.getBoundingClientRect().bottom>110){const i=+d.dataset.i;if(i!==cur){cur=i;lab()}break}}};
+    size();lab();pgs.forEach(d=>io.observe(d));
+  }catch(e){if(my===pdfTok)m.innerHTML=`<div class="empty">${esc((e&&e.msg)||'Could not open this PDF. Check your internet and try again.')}</div>`}
+}
+
 function subject(m){
   const s=S();head(s.name,()=>go({v:'home'}));
-  const c=st.tab==='cards';
-  let h=`<div class="tabs"><button class="${c?'on':''}" data-t="cards">🃏 Flashcards</button><button class="${c?'':'on'}" data-t="notes">📝 Notes</button></div>`;
-  if(c)h+=s.decks.length?s.decks.map(d=>`<div class="item" style="--c:${s.color}" data-id="${d.id}"><div class="t"><b>${esc(d.name)}</b><small>${d.cards.length} cards</small></div><button class="ib" data-e="${d.id}">✎</button></div>`).join(''):`<div class="empty">No flashcard files yet.<br>Tap “+ File” to make one.</div>`;
-  else h+=s.notes.length?s.notes.map(n=>`<div class="item" style="--c:${s.color}" data-id="${n.id}"><div class="t"><b>${esc(n.title||'Untitled')}</b><div><small>${esc((n.text||'').slice(0,60))||'Empty note'}</small></div></div><button class="ib" data-e="${n.id}">✕</button></div>`).join(''):`<div class="empty">No notes yet.<br>Tap “+ Note” to write one.</div>`;
+  s.pdfs=s.pdfs||[];
+  const t=st.tab;
+  const tb=(k,l)=>`<button class="${t===k?'on':''}" data-t="${k}">${l}</button>`;
+  let h=`<div class="tabs">${tb('cards','🃏 Cards')}${tb('notes','📝 Notes')}${tb('pdfs','📄 PDFs')}</div>`;
+  if(t==='cards')h+=s.decks.length?s.decks.map(d=>`<div class="item" style="--c:${s.color}" data-id="${d.id}"><div class="t"><b>${esc(d.name)}</b><small>${d.cards.length} cards</small></div><button class="ib" data-e="1">✎</button></div>`).join(''):`<div class="empty">No flashcard files yet.<br>Tap “+ File” to make one.</div>`;
+  else if(t==='notes')h+=s.notes.length?s.notes.map(n=>`<div class="item" style="--c:${s.color}" data-id="${n.id}"><div class="t"><b>${esc(n.title||'Untitled')}</b><div><small>${esc((n.text||'').slice(0,60))||'Empty note'}</small></div></div><button class="ib" data-e="1">✕</button></div>`).join(''):`<div class="empty">No notes yet.<br>Tap “+ Note” to write one.</div>`;
+  else h+=s.pdfs.length?s.pdfs.map(p=>`<div class="item" style="--c:${s.color}" data-id="${p.id}"><div class="t"><b>📄 ${esc(p.name)}</b><small>${(p.size/1048576).toFixed(1)} MB</small></div><button class="ib" data-e="1">✕</button></div>`).join(''):`<div class="empty">No PDFs yet.<br>Tap “+ PDF” to add a PDF. It opens with the same pages and pictures.</div>`;
   m.innerHTML=h;
-  if(!c){m.querySelector('.tabs').insertAdjacentHTML('afterend','<button class="bigbtn" id="pd" style="background:linear-gradient(135deg,#ff9f43,#ff6b6b);color:#fff">📄 Import PDF as note</button><input type="file" id="pf" accept="application/pdf,.pdf" hidden>');$('#pd').onclick=()=>$('#pf').click();$('#pf').onchange=importPdf}
+  if(t==='notes'){m.querySelector('.tabs').insertAdjacentHTML('afterend','<button class="bigbtn" id="pd" style="background:linear-gradient(135deg,#ff9f43,#ff6b6b);color:#fff">📄 Import PDF text as note</button><input type="file" id="pf" accept="application/pdf,.pdf" hidden>');$('#pd').onclick=()=>$('#pf').click();$('#pf').onchange=importPdf}
   m.querySelectorAll('[data-t]').forEach(e=>e.onclick=()=>go({tab:e.dataset.t}));
-  m.querySelectorAll('.item').forEach(e=>e.onclick=ev=>{if(ev.target.dataset.e)return;go(c?{v:'deck',d:e.dataset.id}:{v:'note',n:e.dataset.id})});
-  m.querySelectorAll('[data-e]').forEach(e=>e.onclick=()=>{
-    if(c){const d=s.decks.find(x=>x.id===e.dataset.e);modal('Edit file',[{label:'File name',val:d.name}],v=>d.name=v[0].trim());
-      const r=document.createElement('button');r.textContent='Delete file';r.style.cssText='width:100%;margin-top:10px;padding:12px;border:0;border-radius:14px;background:none;color:#ff6b6b;font-size:16px';r.onclick=()=>confirmDel('Delete this file and its cards?',()=>{s.decks=s.decks.filter(x=>x!==d)});$('.md').appendChild(r)}
-    else{const n=s.notes.find(x=>x.id===e.dataset.e);confirmDel('Delete this note?',()=>{s.notes=s.notes.filter(x=>x!==n)})}});
-  fab(c?'+ File':'+ Note',()=>{
-    if(c)modal('New flashcard file',[{label:'File name (example: Chapter 1)'}],v=>s.decks.push({id:uid(),name:v[0].trim(),cards:[]}));
-    else{const n={id:uid(),title:'',text:''};s.notes.unshift(n);save();go({v:'note',n:n.id})}});
+  m.querySelectorAll('.item').forEach(e=>e.onclick=ev=>{
+    const id=e.dataset.id,x=ev.target.dataset.e;
+    if(t==='cards'){
+      if(!x)return go({v:'deck',d:id});
+      const d=s.decks.find(y=>y.id===id);modal('Edit file',[{label:'File name',val:d.name}],v=>d.name=v[0].trim());
+      const r=document.createElement('button');r.textContent='Delete file';r.style.cssText='width:100%;margin-top:10px;padding:12px;border:0;border-radius:14px;background:none;color:#ff6b6b;font-size:16px';
+      r.onclick=()=>confirmDel('Delete this file and its cards?',()=>{s.decks=s.decks.filter(y=>y!==d)});$('.md').appendChild(r);
+    }else if(t==='notes'){
+      if(!x)return go({v:'note',n:id});
+      const n=s.notes.find(y=>y.id===id);confirmDel('Delete this note?',()=>{s.notes=s.notes.filter(y=>y!==n)});
+    }else{
+      if(!x)return go({v:'pdf',p:id});
+      const p=s.pdfs.find(y=>y.id===id);
+      confirmDel('Delete this PDF?',()=>{s.pdfs=s.pdfs.filter(y=>y!==p);idbDel(p.id).catch(()=>{});
+        if(db&&user)pcol().where('pid','==',p.id).get().then(q=>q.forEach(d=>d.ref.delete())).catch(()=>{})});
+    }});
+  if(t==='cards')fab('+ File',()=>modal('New flashcard file',[{label:'File name (example: Chapter 1)'}],v=>s.decks.push({id:uid(),name:v[0].trim(),cards:[]})));
+  else if(t==='notes')fab('+ Note',()=>{const n={id:uid(),title:'',text:''};s.notes.unshift(n);save();go({v:'note',n:n.id})});
+  else fab('+ PDF',()=>{const i=document.createElement('input');i.type='file';i.accept='application/pdf,.pdf';i.onchange=addPdf;i.click()});
 }
 
 function deck(m){
@@ -236,6 +359,7 @@ function push(){
 function refresh(){
   if(st.s&&!S())st={v:'home',tab:'cards'};
   else if(st.v==='deck'&&!K())st={v:'subject',s:st.s,tab:'cards'};
+  if(st.v==='pdf')return;
   const a=document.activeElement;
   if($('#ov').innerHTML||(a&&(a.tagName==='TEXTAREA'||a.tagName==='INPUT')&&st.v==='note'))return;
   render();
@@ -261,7 +385,7 @@ function listen(){
 try{
   firebase.initializeApp(FB);db=firebase.firestore();
   db.enablePersistence({synchronizeTabs:true}).catch(()=>{});
-  firebase.auth().onAuthStateChanged(u=>{user=u;listen();if(st.v==='home')render()});
+  firebase.auth().onAuthStateChanged(u=>{user=u;listen();if(st.v==='home')render();if(u)setTimeout(syncPdfs,3000)});
 }catch(e){db=null}
 render();
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
